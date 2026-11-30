@@ -1,23 +1,10 @@
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { MAILPIT_URL } from '../playwright.config';
+import { expect, test, type Page } from '@playwright/test';
+import { latestOtp, resetRateLimits, uniqueEmail } from './support/auth-env';
 
 /**
  * M3 cart journey against the real API + seeded catalog: guest add → cart → update qty →
  * sign in → guest cart merged into the account cart (quantities summed).
  */
-
-async function latestOtp(request: APIRequestContext, to: string): Promise<string> {
-  for (let i = 0; i < 30; i++) {
-    const res = await request.get(`${MAILPIT_URL}/api/v1/search`, {
-      params: { query: `to:"${to}"`, limit: '1' },
-    });
-    const body = (await res.json()) as { messages?: { Subject: string }[] };
-    const match = body.messages?.[0]?.Subject.match(/^(\d{6})\b/);
-    if (match) return match[1];
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  throw new Error(`no OTP mail for ${to}`);
-}
 
 const count = (page: Page) => page.getByTestId('cart-count');
 
@@ -38,8 +25,11 @@ async function addFromTile(page: Page, index: number): Promise<string> {
 /** Seed data repeats titles across products, so lines are addressed by position (oldest first). */
 const qtys = (page: Page) => page.getByTestId('line-qty');
 
+// Shared E2E Redis: clear OTP/sign-in rate-limit windows left by earlier tests and runs.
+test.beforeEach(() => resetRateLimits());
+
 test('guest add → cart → update qty → sign in → cart merged', async ({ page, request }) => {
-  const email = `cart-${Date.now()}@example.test`;
+  const email = uniqueEmail('cart');
   const password = 'Sphere#2026pass';
 
   // An account that already has one item in its cart.

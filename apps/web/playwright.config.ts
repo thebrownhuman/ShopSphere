@@ -12,7 +12,8 @@ const WEB_URL = `http://localhost:${WEB_PORT}`;
 const DATABASE_URL =
   process.env.E2E_DATABASE_URL ??
   'postgresql://shopsphere:shopsphere@localhost:5432/shopsphere_e2e?schema=public';
-const REDIS_URL = process.env.E2E_REDIS_URL ?? 'redis://localhost:6379/5';
+export const REDIS_URL = process.env.E2E_REDIS_URL ?? 'redis://localhost:6379/5';
+const SEARCH_INDEX = process.env.E2E_SEARCH_INDEX ?? 'products_e2e';
 export const MAILPIT_URL = process.env.E2E_MAILPIT_URL ?? 'http://localhost:8025';
 
 export default defineConfig({
@@ -21,6 +22,9 @@ export default defineConfig({
   testIgnore: /(catalog(-api)?|checkout(-api)?|reviews|returns|a11y)\.spec\.ts/,
   timeout: 60_000,
   fullyParallel: false,
+  // One API, DB and per-IP rate limiter shared by every test (like the checkout-api config).
+  // Default workers = cores/2, which on big machines fires >10 OTP requests in one window.
+  workers: 1,
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? 'line' : 'list',
   use: { baseURL: WEB_URL, trace: 'retain-on-failure' },
@@ -41,6 +45,10 @@ export default defineConfig({
         WEB_URL,
         API_URL,
         RATE_LIMIT_PER_MINUTE: '1000',
+        // Own index, rebuilt from this DB on every start: the default `products` index is shared
+        // with dev/other E2E DBs, so search tiles would carry SKU ids this DB doesn't have.
+        SEARCH_INDEX: SEARCH_INDEX,
+        SEED_REINDEX: '1',
       },
     },
     {

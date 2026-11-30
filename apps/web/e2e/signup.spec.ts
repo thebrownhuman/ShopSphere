@@ -1,25 +1,14 @@
-import { expect, test, type APIRequestContext } from '@playwright/test';
-import { MAILPIT_URL } from '../playwright.config';
+import { expect, test } from '@playwright/test';
+import { latestOtp, resetRateLimits, uniqueEmail } from './support/auth-env';
 
-/** Poll Mailpit (where the dev notification provider delivers OTPs) for the latest code. */
-async function latestOtp(request: APIRequestContext, to: string): Promise<string> {
-  for (let i = 0; i < 30; i++) {
-    const res = await request.get(`${MAILPIT_URL}/api/v1/search`, {
-      params: { query: `to:"${to}"`, limit: '1' },
-    });
-    const body = (await res.json()) as { messages?: { Subject: string }[] };
-    const match = body.messages?.[0]?.Subject.match(/^(\d{6})\b/);
-    if (match) return match[1];
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  throw new Error(`no OTP mail for ${to}`);
-}
+// Shared E2E Redis: clear OTP/sign-in rate-limit windows left by earlier tests and runs.
+test.beforeEach(() => resetRateLimits());
 
 test('sign-up with email OTP, add address, sign out, sign back in with password', async ({
   page,
   request,
 }) => {
-  const email = `e2e-${Date.now()}@example.test`;
+  const email = uniqueEmail('e2e');
   const password = 'Sphere#2026pass';
 
   // Protected page bounces to sign-in and remembers where we were going.
@@ -82,7 +71,7 @@ test('sign-up with email OTP, add address, sign out, sign back in with password'
 
 test('unknown identifier goes to OTP sign-up, never a password prompt', async ({ page }) => {
   await page.goto('/signin');
-  await page.getByLabel('Mobile number or email').fill(`nobody-${Date.now()}@example.test`);
+  await page.getByLabel('Mobile number or email').fill(uniqueEmail('nobody'));
   await page.getByRole('button', { name: 'Continue' }).click();
   // Unknown account → OTP sign-up path, never a password prompt.
   await expect(page.getByRole('heading', { name: 'Verify to create your account' })).toBeVisible();
