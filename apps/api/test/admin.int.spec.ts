@@ -336,6 +336,36 @@ describe('admin console (integration, real Postgres)', () => {
       expect(await prisma.dealClaim.count({ where: { dealId: deal.id } })).toBe(5);
       expect((await promos.liveDeals()).some((d) => d.id === deal.id)).toBe(false);
     });
+
+    it('a nearly sold-out deal does not hide another live deal on the same offer', async () => {
+      const promos = app.get(PromotionsService);
+      const window = {
+        startsAt: new Date(Date.now() - 1000).toISOString(),
+        endsAt: new Date(Date.now() + 60_000).toISOString(),
+      };
+      const cheap = await promos.createDeal({
+        offerId,
+        dealPricePaise: 400_000,
+        quantityCap: 5,
+        ...window,
+      });
+      const roomy = await promos.createDeal({
+        offerId,
+        dealPricePaise: 450_000,
+        quantityCap: 5,
+        ...window,
+      });
+      for (let i = 0; i < 4; i++) {
+        await prisma.$transaction((tx) => promos.claim(tx, randomUUID(), cheap.id, 1));
+      }
+      const live = (await promos.liveDealsForOffers([offerId])).get(offerId) ?? [];
+      const ids = live.map((d) => d.id);
+      // Both still live, cheapest first; a 2-unit line must fall through to the roomy deal.
+      expect(ids.indexOf(cheap.id)).toBeGreaterThanOrEqual(0);
+      expect(ids.indexOf(cheap.id)).toBeLessThan(ids.indexOf(roomy.id));
+      expect(live.find((d) => d.quantityCap - d.claimedQty >= 2)?.id).toBe(roomy.id);
+      expect(ids).toContain(roomy.id);
+    });
   });
 
   describe('bank offers', () => {

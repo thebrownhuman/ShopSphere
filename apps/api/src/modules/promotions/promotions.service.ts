@@ -205,11 +205,14 @@ export class PromotionsService {
     return rows.filter((d) => d.claimedQty < d.quantityCap).slice(0, limit);
   }
 
-  /** Cheapest live, not-sold-out deal per offer id (checkout pricing). */
+  /**
+   * Live, not-sold-out deals per offer id, cheapest first (checkout pricing). All of them, not
+   * just the cheapest: a nearly sold-out deal must not hide another live deal with units left.
+   */
   async liveDealsForOffers(
     offerIds: string[],
     now = new Date(),
-  ): Promise<Map<string, LightningDeal>> {
+  ): Promise<Map<string, LightningDeal[]>> {
     if (!offerIds.length) return new Map();
     const rows = await this.prisma.lightningDeal.findMany({
       where: {
@@ -218,11 +221,14 @@ export class PromotionsService {
         startsAt: { lte: now },
         endsAt: { gt: now },
       },
-      orderBy: { dealPricePaise: 'asc' },
+      orderBy: [{ dealPricePaise: 'asc' }, { endsAt: 'asc' }],
     });
-    const out = new Map<string, LightningDeal>();
+    const out = new Map<string, LightningDeal[]>();
     for (const d of rows) {
-      if (d.claimedQty < d.quantityCap && !out.has(d.offerId)) out.set(d.offerId, d);
+      if (d.claimedQty >= d.quantityCap) continue;
+      const list = out.get(d.offerId) ?? [];
+      list.push(d);
+      out.set(d.offerId, list);
     }
     return out;
   }

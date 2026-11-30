@@ -4,6 +4,7 @@ import type {
   CheckoutSession,
   DealOfferOption,
   HomeResponse,
+  LightningDealView,
   PlaceOrderResponse,
 } from '@shopsphere/types';
 // Seeded super-admin (apps/api/prisma/seed-admin.ts; values from ADMIN_SEED_* / .env.example).
@@ -65,6 +66,19 @@ test('admin: lightning deal on home, bank-offer checkout, manual refund', async 
   );
   if (login.status !== 'authenticated') throw new Error('admin login failed');
   const admin = { Authorization: `Bearer ${login.accessToken}` };
+  // The E2E database is reused across runs: switch off deals earlier runs of this spec left
+  // live, or they crowd the new one out of the home row (12) and the CMS preview (first 6).
+  const existing = await json<LightningDealView[]>(
+    await request.get(`${API_URL}/admin/promotions/deals`, { headers: admin }),
+  );
+  for (const d of existing.filter((x) => x.active && /^Lightning .* #\d+$/.test(x.title))) {
+    await json(
+      await request.put(`${API_URL}/admin/promotions/deals/${d.id}`, {
+        headers: admin,
+        data: { active: false },
+      }),
+    );
+  }
   const options = await json<DealOfferOption[]>(
     await request.get(`${API_URL}/admin/promotions/offers?q=an`, { headers: admin }),
   );

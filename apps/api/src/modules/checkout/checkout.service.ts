@@ -409,8 +409,11 @@ export class CheckoutService {
       now,
     );
     for (const l of lines) {
-      const deal = l.offer && !l.blocking ? deals.get(l.offer.id) : undefined;
-      if (!deal || deal.quantityCap - deal.claimedQty < l.item.qty) continue;
+      // Cheapest live deal that can still cover the whole line.
+      const deal = (l.offer && !l.blocking ? deals.get(l.offer.id) : undefined)?.find(
+        (d) => d.quantityCap - d.claimedQty >= l.item.qty,
+      );
+      if (!deal) continue;
       const unit = n(deal.dealPricePaise);
       l.dealId = deal.id;
       l.lineTotalPaise = unit * l.item.qty;
