@@ -2,7 +2,15 @@
 
 import type { AddToCartResponse, CartLine, CartResponse, ProductCard } from '@shopsphere/types';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { track } from './analytics';
 import { ApiRequestError, apiRequest, type RequestOptions } from './api';
 import { useAuth } from './auth';
@@ -79,12 +87,19 @@ export function CartProvider({ children }: { children: ReactNode }) {
   const [bump, setBump] = useState(0);
   const [drawer, setDrawer] = useState<DrawerState | null>(null);
   const key = useMemo(() => ['cart', pincode, user?.id ?? 'guest'], [pincode, user?.id]);
+  // The key can change while a write is in flight (silent sign-in finishing on page load); the
+  // server's answer belongs to the cart the header shows now, not the one at click time.
+  const latestKey = useRef(key);
+  latestKey.current = key;
 
   const call = useCallback(
     <T,>(path: string, opts?: Omit<RequestOptions, 'accessToken'>) => {
       const sep = path.includes('?') ? '&' : '?';
       const url = `${path}${sep}pincode=${pincode}`;
-      return status === 'authenticated' ? request<T>(url, opts) : apiRequest<T>(url, opts);
+      // While the silent refresh is in flight, `request` waits for it (falling back to no token if
+      // it fails). Sending anonymously instead would put a signed-in shopper's write in the
+      // device's guest cart.
+      return status === 'anonymous' ? apiRequest<T>(url, opts) : request<T>(url, opts);
     },
     [status, request, pincode],
   );
@@ -107,7 +122,10 @@ export function CartProvider({ children }: { children: ReactNode }) {
       const before = qc.getQueryData<CartResponse>(key);
       if (before && optimistic) qc.setQueryData(key, optimistic(before));
       try {
-        qc.setQueryData(key, await fn());
+        const next = await fn();
+        // A fetch may have started while the write was in flight; its snapshot predates `next`.
+        await qc.cancelQueries({ queryKey: latestKey.current });
+        qc.setQueryData(latestKey.current, next);
         return { ok: true };
       } catch (err) {
         qc.setQueryData(key, before);
@@ -129,7 +147,10 @@ export function CartProvider({ children }: { children: ReactNode }) {
           method: 'POST',
           body: { sku: input.sku, sellerId: input.sellerId, qty: input.qty, pincode },
         });
-        qc.setQueryData(key, res.cart);
+        // A GET /cart in flight (page load, focus refetch) holds a snapshot from before this add;
+        // left alone it would land after us and wipe the new line from the cache.
+        await qc.cancelQueries({ queryKey: latestKey.current });
+        qc.setQueryData(latestKey.current, res.cart);
         setDrawer({ lineId: res.lineId, addOns: res.addOns });
         const line = allLines(res.cart).find((l) => l.id === res.lineId);
         track('add_to_cart', {
@@ -146,7 +167,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
         setPending((p) => p - input.qty);
       }
     },
-    [call, qc, key, pincode],
+    [call, qc, pincode],
   );
 
   const setQty = useCallback(
