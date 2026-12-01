@@ -14,6 +14,7 @@ import {
 } from './domain/payment.types';
 import { PAYABLE_ORDER_SOURCE, PayableOrderSource } from './orders/payable-order-source';
 import type {
+  GatewayOrderState,
   GatewayPayment,
   NormalizedEvent,
   PaymentProvider,
@@ -148,22 +149,27 @@ export class PaymentService {
 
   /**
    * Browser return (`/checkout/result`): verifies the redirect HMAC and marks the payment PENDING.
-   * Does not mark the order paid; that waits for the webhook. Gateways whose redirect we cannot
-   * verify (real ShopSphere Bank) are confirmed with an authenticated status fetch instead, which
-   * is applied like a reconciliation result (so an already-captured payment marks the order paid).
+   * Does not mark the order paid; that waits for the webhook. Gateways with their own redirect
+   * scheme (real ShopSphere Bank) go through checkReturn() instead.
    */
   async verifyReturn(
     orderId: string,
     input: {
       provider: string;
       providerOrderId: string;
-      providerPaymentId: string;
+      providerPaymentId?: string | null;
+      status?: string | null;
+      keyId?: string | null;
       signature: string;
     },
   ) {
     const provider = this.providers.get(input.provider);
-    if (provider.confirmRedirect) return this.confirmReturn(orderId, provider, input);
-    if (!provider.verifySignature(input)) {
+    if (provider.checkReturn) return this.checkReturn(orderId, provider, input);
+    const providerPaymentId = input.providerPaymentId;
+    if (
+      !providerPaymentId ||
+      !provider.verifySignature({ ...input, providerPaymentId: providerPaymentId })
+    ) {
       throw new AppError('SIGNATURE_INVALID', 'Payment signature verification failed');
     }
     const payment = (await this.repo.listPaymentsByOrder(orderId)).find(
@@ -179,13 +185,13 @@ export class PaymentService {
     await this.withUniqueRetry(() =>
       this.repo.transaction(async (tx) => {
         await tx.lockOrder(orderId);
-        const attempt = await tx.findAttempt(provider.name, input.providerPaymentId);
+        const attempt = await tx.findAttempt(provider.name, providerPaymentId);
         if (!attempt) {
           await tx.createAttempt({
             paymentId: payment.id,
             orderId,
             provider: provider.name,
-            providerPaymentId: input.providerPaymentId,
+            providerPaymentId,
             amount: payment.amount,
             currency: payment.currency,
             method: null,
@@ -202,10 +208,24 @@ export class PaymentService {
     return this.status(orderId);
   }
 
-  private async confirmReturn(
+  /**
+   * Real ShopSphere Bank return. A signed redirect is applied as what it is, a hint: AUTHORIZED
+   * marks the payment PENDING, FAILED marks the attempt failed, CANCELLED changes nothing. A legacy
+   * (unsigned) redirect is confirmed by reading the bank order and the claimed payment, applied
+   * like a reconciliation result. Either way the order becomes PAID only through a capture
+   * (payment.captured webhook or a captured payment read from the bank). A redirect that fails
+   * verification is logged and rejected without recording anything.
+   */
+  private async checkReturn(
     orderId: string,
     provider: PaymentProvider,
-    input: { providerOrderId: string; providerPaymentId: string },
+    input: {
+      providerOrderId: string;
+      providerPaymentId?: string | null;
+      status?: string | null;
+      keyId?: string | null;
+      signature: string;
+    },
   ) {
     const payment = (await this.repo.listPaymentsByOrder(orderId)).find(
       (p) => p.provider === provider.name && p.providerOrderId === input.providerOrderId,
@@ -217,16 +237,79 @@ export class PaymentService {
         HttpStatus.NOT_FOUND,
       );
     }
-    const gp = await provider.confirmRedirect!(input);
-    if (!gp) throw new AppError('SIGNATURE_INVALID', 'Payment does not belong to this order');
-    const event = paymentEventFor(gp, 'confirm');
+    const paymentId = input.providerPaymentId || null;
+    const check = await provider.checkReturn!({
+      providerOrderId: input.providerOrderId,
+      providerPaymentId: paymentId,
+      status: input.status || null,
+      keyId: input.keyId || null,
+      signature: input.signature,
+    });
+
+    if (check.kind === 'rejected') {
+      this.log.warn(
+        `return redirect rejected: order ${orderId}, ${provider.name} order ` +
+          `${input.providerOrderId}, payment ${paymentId ?? '-'}: ${check.reason}`,
+      );
+      throw new AppError('SIGNATURE_INVALID', 'Payment redirect could not be verified');
+    }
+
+    if (check.kind === 'signed') {
+      if (check.status !== 'CANCELLED' && paymentId) {
+        const failed = check.status === 'FAILED';
+        const gp: GatewayPayment = {
+          providerPaymentId: paymentId,
+          providerOrderId: input.providerOrderId,
+          amountPaise: payment.amount,
+          currency: payment.currency,
+          status: failed ? 'failed' : 'authorized',
+          method: null,
+          errorReason: failed ? 'FAILED' : null,
+        };
+        await this.applyEvent(
+          provider.name,
+          {
+            eventId: `return:${paymentId}:${gp.status}`,
+            type: failed ? 'payment.failed' : 'payment.authorized',
+            payment: gp,
+          },
+          { source: 'return-signed', status: check.status, payment: jsonSafe(gp) },
+        );
+      }
+      return this.status(orderId);
+    }
+
+    const event = check.payment && paymentEventFor(check.payment, 'confirm');
     if (event) {
       await this.applyEvent(provider.name, event, {
         source: 'return-confirm',
-        payment: jsonSafe(gp),
+        payment: jsonSafe(check.payment),
       });
     }
+    await this.expireIfGatewayClosed(payment, check.orderState);
     return this.status(orderId);
+  }
+
+  /**
+   * The gateway expired or cancelled its order (real bank: 30 min unpaid), so it can no longer be
+   * paid: an open payment for it becomes EXPIRED (a capture arriving anyway is refunded).
+   */
+  private async expireIfGatewayClosed(
+    payment: PaymentRecord,
+    state: GatewayOrderState,
+  ): Promise<boolean> {
+    if (state !== 'expired' && state !== 'cancelled') return false;
+    return this.repo.transaction(async (tx) => {
+      await tx.lockOrder(payment.orderId);
+      const current = await tx.findPaymentByProviderOrder(
+        payment.provider,
+        payment.providerOrderId,
+      );
+      if (!current || (current.status !== 'CREATED' && current.status !== 'PENDING')) return false;
+      if (await tx.getOrderCapture(payment.orderId)) return false;
+      await tx.updatePaymentStatus(current.id, 'EXPIRED');
+      return true;
+    });
   }
 
   async status(orderId: string) {
@@ -377,12 +460,21 @@ export class PaymentService {
             summary.captureRequested += 1;
           }
         }
+        if (
+          provider.fetchOrderState &&
+          (await this.expireIfGatewayClosed(
+            payment,
+            await provider.fetchOrderState(payment.providerOrderId),
+          ))
+        ) {
+          summary.expired += 1;
+        }
       } catch (err) {
         summary.errors += 1;
         this.log.warn(`reconcile ${payment.id} failed: ${(err as Error).message}`);
       }
     }
-    summary.expired = await this.repo.expireStalePayments(windowStart);
+    summary.expired += await this.repo.expireStalePayments(windowStart);
     for (const refund of await this.repo.listRefundsByStatus('PENDING')) {
       await this.executeRefund(refund.id);
       summary.refundsRetried += 1;

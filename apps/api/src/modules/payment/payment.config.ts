@@ -28,6 +28,13 @@ export const paymentEnvSchema = z
     BANK_CHECKOUT_BASE_URL: z.string().url().optional(),
     BANK_PUBLISHABLE_KEY: z.string().startsWith('pk_').optional(),
     BANK_MERCHANT_ID: z.string().uuid().optional(),
+    /**
+     * The API key used before the current one (real mode, optional). Bank return redirects are
+     * signed with the key the order was created with, so keep the old secret until orders made
+     * with it have finished (bank orders expire after 30 min unpaid).
+     */
+    BANK_KEY_ID_PREVIOUS: z.string().min(1).optional(),
+    BANK_KEY_SECRET_PREVIOUS: z.string().min(1).optional(),
     /** Worker -> API internal calls (reconcile) and manual refunds until admin RBAC lands. */
     PAYMENT_INTERNAL_TOKEN: z.string().min(16).default('dev-internal-token-change-me'),
     PAYMENT_DEV_ROUTES: bool.optional(),
@@ -56,6 +63,10 @@ export const paymentEnvSchema = z
             keyId: env.BANK_KEY_ID,
             keySecret: env.BANK_KEY_SECRET,
             webhookSecret: env.BANK_WEBHOOK_SECRET,
+            previousKey:
+              env.BANK_KEY_ID_PREVIOUS && env.BANK_KEY_SECRET_PREVIOUS
+                ? { keyId: env.BANK_KEY_ID_PREVIOUS, keySecret: env.BANK_KEY_SECRET_PREVIOUS }
+                : null,
           }
         : null,
   }));
@@ -83,6 +94,11 @@ export function loadPaymentConfig(raw: Record<string, string | undefined>): Paym
     if (missing.length) {
       throw new Error(
         `Invalid payment environment: BANK_GATEWAY_MODE=real needs ${missing.join(', ')}`,
+      );
+    }
+    if (!raw.BANK_KEY_ID_PREVIOUS !== !raw.BANK_KEY_SECRET_PREVIOUS) {
+      throw new Error(
+        'Invalid payment environment: set both BANK_KEY_ID_PREVIOUS and BANK_KEY_SECRET_PREVIOUS, or neither',
       );
     }
   }

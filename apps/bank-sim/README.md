@@ -56,16 +56,30 @@ orders, outbox, first-capture-wins and the webhook route `POST /payments/webhook
 | API | `BANK_API_URL` (`/v1/orders`…) | `BANK_API_BASE_URL` + `/gateway/orders`…, money `{paise, currency}` |
 | Auth | Basic `BANK_KEY_ID:BANK_KEY_SECRET` | same vars, holding the gateway TEST key; `Idempotency-Key` on every money call |
 | Checkout | `BANK_CHECKOUT_URL?order_id&key_id&callback_url` | `BANK_CHECKOUT_BASE_URL/{orderId}?key=BANK_PUBLISHABLE_KEY`; `returnUrl` is fixed when the order is created |
-| Return redirect | HMAC we verify | signed with a bank-internal key: treated as a hint, confirmed with `GET /gateway/payments/{id}` |
+| Return redirect | HMAC we verify | `?order_id&payment_id&status&key_id&signature`, HMAC-SHA256 with the secret of the key named by `key_id` (current or `BANK_KEY_*_PREVIOUS`); no `key_id` (legacy) = confirmed with `GET /gateway/orders/{id}` |
 | Webhook signature | `x-bank-signature` = HMAC(raw body) | `Bank-Signature: v1=HMAC(whsec, ts + "." + body)` (one or two `v1=`), `Bank-Webhook-Timestamp` within 5 min, dedupe on `Bank-Webhook-Id` |
 | Capture | immediate (or via `/dev`) | AUTOMATIC: bank job ~1 min after the OTP; until then the order shows "Payment pending" |
 | Methods | card, UPI, net banking, fixed OTP `123456` | the bank's own cards only; OTP is mailed to Mailpit (`TEST_OTP_MAILBOX`) |
 | Seller payouts (`/v1/payouts`) | yes | not offered by the gateway: payouts are refused (stay PROCESSING, no key is sent anywhere) |
 
+Return redirect (bank v1.1.1). `signature` = lowercase hex HMAC-SHA256(key secret, message), where
+message is `order_id|payment_id` (`status=AUTHORIZED`), `order_id|payment_id|FAILED` (`FAILED`) or
+`order_id||CANCELLED` (cancel link, no `payment_id`); compared in constant time. The storefront's
+`/checkout/result` forwards the query to `POST /payments/:orderId/verify`. A valid AUTHORIZED marks
+the payment PENDING, FAILED marks the attempt failed, CANCELLED records nothing. A bad signature or
+an unknown `key_id` is logged and rejected (400 `SIGNATURE_INVALID`) without recording anything. The
+redirect is only a hint either way: the order is PAID only on `payment.captured` or a captured
+payment read from the bank. After rotating the gateway key, keep the old one as
+`BANK_KEY_ID_PREVIOUS`/`BANK_KEY_SECRET_PREVIOUS` until orders made with it have ended (orders
+expire after 30 min unpaid).
+
 Status mapping (bank -> ours): `AUTHORIZED` -> authorized (payment PENDING); `CAPTURED`,
 `PARTIALLY_REFUNDED`, `DISPUTED` -> captured (order PAID); `REFUNDED` -> refunded; `FAILED`, `VOIDED`,
-`EXPIRED` -> failed; `CREATED`, `REQUIRES_OTP` -> nothing yet. Reconciliation polls
-`/gateway/orders/{id}/payments` but never captures (the bank does).
+`EXPIRED` -> failed; `CREATED`, `REQUIRES_OTP` -> nothing yet. Bank order `EXPIRED` (30 min unpaid)
+or `CANCELLED` -> our open payment becomes EXPIRED (a capture arriving anyway is refunded).
+Reconciliation polls `/gateway/orders/{id}/payments` and `/gateway/orders/{id}` but never captures
+(the bank does). There is no void endpoint: an uncaptured authorisation expires after 7 days. Refunds
+always send the amount (the bank refunds in full when it is left out).
 
 Setup (local only, never commit values):
 
@@ -81,4 +95,6 @@ Setup (local only, never commit values):
    also needs `TEST_CARD_*` and `TEST_OTP_*` from `shopsphere.env` in the same `.env`. It pays
    with the test card (OTP read from Mailpit), waits for the `payment.captured` webhook
    (AUTOMATIC capture takes about a minute), checks the order is PAID, refunds part of it and
-   waits for `refund.processed`.
+   waits for `refund.processed`. It forwards the bank's return redirect to verify like the
+   storefront does, checks a tampered signature is rejected, and fails on a redirect without
+   `key_id` unless `LIVE_ALLOW_LEGACY_REDIRECT=1`.

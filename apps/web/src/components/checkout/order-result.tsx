@@ -145,15 +145,21 @@ export function OrderResult() {
     const paymentId = q.get('payment_id');
     const signature = q.get('signature');
     const providerOrderId = q.get('order_id');
-    // The real ShopSphere Bank signs its redirect with a key we cannot check: the server then
-    // confirms the payment with the bank itself, so a missing/opaque signature is still sent on.
+    const redirectStatus = q.get('status');
+    const keyId = q.get('key_id');
+    // Everything the gateway put on the redirect goes to the server, which verifies it (real
+    // ShopSphere Bank: HMAC with the key named by key_id; legacy redirects without key_id are
+    // confirmed with the bank instead). A rejected redirect is ignored here: the page follows the
+    // order status, which only the server's verified events move.
     const verify =
-      paymentId && providerOrderId
+      providerOrderId && (paymentId || redirectStatus === 'CANCELLED')
         ? api
             .verifyRedirect(orderId, {
               provider: (q.get('provider') ?? 'bank') as GatewayProvider,
               providerOrderId,
-              providerPaymentId: paymentId,
+              ...(paymentId ? { providerPaymentId: paymentId } : {}),
+              ...(redirectStatus ? { status: redirectStatus } : {}),
+              ...(keyId ? { keyId } : {}),
               signature: signature ?? '',
             })
             .catch(() => undefined)

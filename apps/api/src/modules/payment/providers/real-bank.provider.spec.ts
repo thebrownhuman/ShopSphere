@@ -2,10 +2,13 @@ import { BankPayoutClient, PayoutUnavailableError } from '../../settlement/bank-
 import { loadPaymentConfig } from '../payment.config';
 import {
   BankWirePayment,
+  mapBankOrderStatus,
   mapBankPaymentStatus,
   RealBankProvider,
+  returnSignatureMessage,
   toGatewayPayment,
   verifyBankSignature,
+  verifyReturnSignature,
 } from './real-bank.provider';
 import { hmacSha256Hex } from './signature';
 
@@ -169,6 +172,120 @@ describe('RealBankProvider.verifyWebhook', () => {
   });
 });
 
+describe('return redirect signature (bank v1.1.1)', () => {
+  it('matches the bank test vector', () => {
+    expect(hmacSha256Hex('sk_test_abc', 'o|p')).toBe(
+      '1f4f6d81dc3b7c5ffd52b02bbb17a2395d94749e7a365d8f29caed8d993f25ad',
+    );
+    expect(
+      verifyReturnSignature(
+        'sk_test_abc',
+        'o',
+        'p',
+        'AUTHORIZED',
+        '1f4f6d81dc3b7c5ffd52b02bbb17a2395d94749e7a365d8f29caed8d993f25ad',
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ['AUTHORIZED', 'pay_1', 'order_1|pay_1'],
+    ['FAILED', 'pay_1', 'order_1|pay_1|FAILED'],
+    ['CANCELLED', null, 'order_1||CANCELLED'],
+  ])('%s signs "%s"', (status, paymentId, message) => {
+    expect(returnSignatureMessage('order_1', paymentId, status)).toBe(message);
+    const sig = hmacSha256Hex('sk_test_abc', message);
+    expect(verifyReturnSignature('sk_test_abc', 'order_1', paymentId, status, sig)).toBe(true);
+    expect(verifyReturnSignature('sk_test_other', 'order_1', paymentId, status, sig)).toBe(false);
+  });
+
+  it('never signs other statuses or a payment-less AUTHORIZED/FAILED', () => {
+    expect(returnSignatureMessage('o', 'p', 'CAPTURED')).toBeNull();
+    expect(returnSignatureMessage('o', 'p', null)).toBeNull();
+    expect(returnSignatureMessage('o', null, 'AUTHORIZED')).toBeNull();
+    expect(returnSignatureMessage('o', null, 'FAILED')).toBeNull();
+    const sig = hmacSha256Hex('k', 'o|p');
+    expect(verifyReturnSignature('k', 'o', 'p', 'CAPTURED', sig)).toBe(false);
+  });
+
+  it('rejects a signature moved to another status, order or payment', () => {
+    const sig = hmacSha256Hex('k', 'o|p');
+    expect(verifyReturnSignature('k', 'o', 'p', 'FAILED', sig)).toBe(false);
+    expect(verifyReturnSignature('k', 'o2', 'p', 'AUTHORIZED', sig)).toBe(false);
+    expect(verifyReturnSignature('k', 'o', 'p2', 'AUTHORIZED', sig)).toBe(false);
+  });
+
+  it('accepts uppercase hex, rejects truncated, empty and non-hex signatures', () => {
+    const sig = hmacSha256Hex('k', 'o|p');
+    expect(verifyReturnSignature('k', 'o', 'p', 'AUTHORIZED', sig.toUpperCase())).toBe(true);
+    expect(verifyReturnSignature('k', 'o', 'p', 'AUTHORIZED', sig.slice(0, 62))).toBe(false);
+    expect(verifyReturnSignature('k', 'o', 'p', 'AUTHORIZED', '')).toBe(false);
+    expect(verifyReturnSignature('k', 'o', 'p', 'AUTHORIZED', `${sig.slice(0, 63)}z`)).toBe(false);
+  });
+});
+
+describe('RealBankProvider.checkReturn (signed)', () => {
+  const p = provider({ previousKey: { keyId: 'key_old', keySecret: 'secret_old' } });
+  const base = { providerOrderId: 'order_1', providerPaymentId: 'pay_1' as string | null };
+
+  it('picks the secret by key_id: current and previous key', async () => {
+    await expect(
+      p.checkReturn({
+        ...base,
+        status: 'AUTHORIZED',
+        keyId: 'key_unit',
+        signature: hmacSha256Hex('secret_unit', 'order_1|pay_1'),
+      }),
+    ).resolves.toEqual({ kind: 'signed', status: 'AUTHORIZED' });
+    await expect(
+      p.checkReturn({
+        ...base,
+        status: 'FAILED',
+        keyId: 'key_old',
+        signature: hmacSha256Hex('secret_old', 'order_1|pay_1|FAILED'),
+      }),
+    ).resolves.toEqual({ kind: 'signed', status: 'FAILED' });
+    await expect(
+      p.checkReturn({
+        providerOrderId: 'order_1',
+        providerPaymentId: null,
+        status: 'CANCELLED',
+        keyId: 'key_unit',
+        signature: hmacSha256Hex('secret_unit', 'order_1||CANCELLED'),
+      }),
+    ).resolves.toEqual({ kind: 'signed', status: 'CANCELLED' });
+  });
+
+  it('rejects an unknown key, a mismatch and an unsigned status without calling the bank', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch');
+    const sig = hmacSha256Hex('secret_unit', 'order_1|pay_1');
+    await expect(
+      p.checkReturn({ ...base, status: 'AUTHORIZED', keyId: 'key_gone', signature: sig }),
+    ).resolves.toEqual({ kind: 'rejected', reason: 'unknown key_id' });
+    await expect(
+      p.checkReturn({ ...base, status: 'AUTHORIZED', keyId: 'key_old', signature: sig }),
+    ).resolves.toEqual({ kind: 'rejected', reason: 'signature mismatch' });
+    await expect(
+      p.checkReturn({ ...base, status: 'CAPTURED', keyId: 'key_unit', signature: sig }),
+    ).resolves.toEqual({ kind: 'rejected', reason: 'unsigned status' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
+});
+
+describe('bank order status mapping', () => {
+  it.each([
+    ['CREATED', 'open'],
+    ['ATTEMPTED', 'open'],
+    ['PAID', 'paid'],
+    ['EXPIRED', 'expired'],
+    ['CANCELLED', 'cancelled'],
+    ['SOMETHING_NEW', 'open'],
+  ])('%s -> %s', (bank, ours) => {
+    expect(mapBankOrderStatus(bank)).toBe(ours);
+  });
+});
+
 describe('bank status mapping', () => {
   it.each([
     ['CREATED', 'created'],
@@ -222,6 +339,20 @@ describe('real-mode config', () => {
     const noSecret: Record<string, string> = { ...full };
     delete noSecret.BANK_KEY_SECRET;
     expect(() => loadPaymentConfig(noSecret)).toThrow(/BANK_KEY_SECRET/);
+  });
+
+  it('takes an optional previous key, only as a pair', () => {
+    expect(loadPaymentConfig(full).realBank?.previousKey).toBeNull();
+    expect(
+      loadPaymentConfig({
+        ...full,
+        BANK_KEY_ID_PREVIOUS: 'key_old',
+        BANK_KEY_SECRET_PREVIOUS: 'sk_old',
+      }).realBank?.previousKey,
+    ).toEqual({ keyId: 'key_old', keySecret: 'sk_old' });
+    expect(() => loadPaymentConfig({ ...full, BANK_KEY_ID_PREVIOUS: 'key_old' })).toThrow(
+      /BANK_KEY_SECRET_PREVIOUS/,
+    );
   });
 
   it('never sends the real gateway key to the simulator payout API', async () => {

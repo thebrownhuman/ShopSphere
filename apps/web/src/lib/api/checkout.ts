@@ -183,7 +183,11 @@ function realApi(request: Requester) {
       body: {
         provider: GatewayProvider;
         providerOrderId: string;
-        providerPaymentId: string;
+        /** Absent on a ShopSphere Bank cancel redirect. */
+        providerPaymentId?: string;
+        /** ShopSphere Bank redirect `status` and `key_id` (signed redirects). */
+        status?: string;
+        keyId?: string;
         signature: string;
       },
     ) {
@@ -224,7 +228,11 @@ export function checkoutApi(request: Requester) {
       body: {
         provider: GatewayProvider;
         providerOrderId: string;
-        providerPaymentId: string;
+        /** Absent on a ShopSphere Bank cancel redirect. */
+        providerPaymentId?: string;
+        /** ShopSphere Bank redirect `status` and `key_id` (signed redirects). */
+        status?: string;
+        keyId?: string;
         signature: string;
       },
     ) {

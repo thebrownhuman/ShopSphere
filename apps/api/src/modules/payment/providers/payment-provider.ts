@@ -46,6 +46,27 @@ export interface GatewayRefund {
   status: 'pending' | 'processed' | 'failed';
 }
 
+export type GatewayOrderState = 'open' | 'paid' | 'expired' | 'cancelled';
+
+/** The query of a gateway's return redirect, as the storefront received it. */
+export interface ReturnRedirect {
+  providerOrderId: string;
+  providerPaymentId: string | null;
+  /** Outcome the gateway claims (e.g. AUTHORIZED, FAILED, CANCELLED). */
+  status: string | null;
+  /** API key whose secret signed the redirect; absent on legacy redirects. */
+  keyId: string | null;
+  signature: string;
+}
+
+export type ReturnCheck =
+  /** Signature (or ownership) check failed: nothing may be recorded. */
+  | { kind: 'rejected'; reason: string }
+  /** Signature valid: the gateway did send the shopper back with this outcome. */
+  | { kind: 'signed'; status: 'AUTHORIZED' | 'FAILED' | 'CANCELLED' }
+  /** Unsigned redirect, confirmed by reading the order (and the claimed payment) from the gateway. */
+  | { kind: 'confirmed'; orderState: GatewayOrderState; payment: GatewayPayment | null };
+
 /** What the browser needs to open the gateway's hosted checkout. Card data never touches us. */
 export type CheckoutDescriptor =
   | {
@@ -70,14 +91,13 @@ export interface PaymentProvider {
     signature: string;
   }): boolean;
   /**
-   * For gateways whose redirect signature we cannot verify: confirms the redirect with an
-   * authenticated server call instead. Null when the payment does not belong to that order.
-   * When present, the service uses it instead of verifySignature().
+   * For gateways with their own return-redirect scheme (real ShopSphere Bank): checks the
+   * redirect's signature, or confirms an unsigned (legacy) redirect with an authenticated server
+   * call. When present, the service uses it instead of verifySignature().
    */
-  confirmRedirect?(input: {
-    providerOrderId: string;
-    providerPaymentId: string;
-  }): Promise<GatewayPayment | null>;
+  checkReturn?(input: ReturnRedirect): Promise<ReturnCheck>;
+  /** The gateway order's lifecycle, for gateways that expire unpaid orders themselves. */
+  fetchOrderState?(providerOrderId: string): Promise<GatewayOrderState>;
   /** Verifies and normalises a webhook; throws AppError WEBHOOK_SIGNATURE_INVALID on tamper. */
   verifyWebhook(
     rawBody: Buffer,

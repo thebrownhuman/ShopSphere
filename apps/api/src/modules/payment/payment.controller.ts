@@ -40,8 +40,16 @@ const initiateSchema = z.object({
 const verifySchema = z.object({
   provider: z.enum(PROVIDERS),
   providerOrderId: z.string().min(1).max(64),
-  providerPaymentId: z.string().min(1).max(64),
-  /** HMAC from the redirect; empty for gateways confirmed server-side (real ShopSphere Bank). */
+  /** Absent only on a ShopSphere Bank cancel redirect (`status=CANCELLED`). */
+  providerPaymentId: z.string().min(1).max(64).optional(),
+  /** Redirect `status` (real ShopSphere Bank: AUTHORIZED, FAILED or CANCELLED). */
+  status: z
+    .string()
+    .regex(/^[A-Z_]{1,32}$/)
+    .optional(),
+  /** Redirect `key_id` (real ShopSphere Bank): the API key whose secret signed it. */
+  keyId: z.string().min(1).max(128).optional(),
+  /** HMAC from the redirect; empty on a legacy ShopSphere Bank redirect (confirmed server-side). */
   signature: z.string().max(256).default(''),
 });
 

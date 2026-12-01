@@ -10,10 +10,14 @@
  *   node --env-file=.env scripts/real-bank-live.mjs
  *
  * Flow: dev order -> initiate (bank order) -> pay with TEST_CARD_* through the bank's checkout
- * API -> OTP from Mailpit -> return-page confirm (verify) -> wait for the payment.captured
+ * API -> OTP from Mailpit -> forward the bank's signed return redirect to verify, as the
+ * storefront does (a tampered copy must be rejected first) -> wait for the payment.captured
  * webhook -> order PAID -> partial refund -> wait for the refund.processed webhook.
  *
- * Never prints keys, card data or the OTP.
+ * The redirect must carry key_id (bank v1.1.1 signed redirect); set LIVE_ALLOW_LEGACY_REDIRECT=1
+ * to accept a legacy one (confirmed server-side with GET /gateway/orders/{id}).
+ *
+ * Never prints keys, signatures, card data or the OTP.
  */
 import { randomUUID } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
@@ -149,7 +153,22 @@ async function bankCheckout(providerOrderId) {
   });
   const verified = await json(otpRes, 'bank OTP verify');
   step(`3DS verify: ${verified.status}`);
-  return paymentId;
+  if (!verified.redirectUrl) fail('bank OTP verify returned no redirectUrl');
+  return { paymentId, redirect: new URL(verified.redirectUrl, BANK) };
+}
+
+/** What the storefront's /checkout/result sends to verify, from the bank's redirect query. */
+function verifyBody(redirect, signature) {
+  const q = redirect.searchParams;
+  const body = {
+    provider: 'bank',
+    providerOrderId: q.get('order_id') ?? '',
+    signature: signature ?? q.get('signature') ?? '',
+  };
+  if (q.get('payment_id')) body.providerPaymentId = q.get('payment_id');
+  if (q.get('status')) body.status = q.get('status');
+  if (q.get('key_id')) body.keyId = q.get('key_id');
+  return body;
 }
 
 async function webhookSeen(type, needle) {
@@ -174,15 +193,43 @@ async function main() {
     fail('initiate did not return a hosted-checkout redirect');
   step(`bank order ${init.providerOrderId}, checkout ${new URL(init.checkout.url).origin}`);
 
-  const paymentId = await bankCheckout(init.providerOrderId);
+  const { paymentId, redirect } = await bankCheckout(init.providerOrderId);
+  const rq = redirect.searchParams;
+  if (rq.get('order_id') !== init.providerOrderId || rq.get('payment_id') !== paymentId) {
+    fail('bank redirect does not name this order and payment');
+  }
+  if (`${redirect.origin}${redirect.pathname}` !== `${RETURN_ORIGIN}/checkout/result`) {
+    fail('bank redirect does not go to our returnUrl');
+  }
+  const signed = Boolean(rq.get('key_id'));
+  step(
+    `bank redirect status=${rq.get('status')}, ${signed ? 'signed (key_id present)' : 'legacy (no key_id)'}`,
+  );
+  if (!signed && env.LIVE_ALLOW_LEGACY_REDIRECT !== '1') {
+    fail('bank redirect has no key_id: bank older than v1.1.1, or the key was issued before it');
+  }
 
-  // What the storefront return page does: server-side confirm via authenticated GET.
-  const confirmed = await shop('POST', `/payments/${order.orderId}/verify`, {
-    provider: 'bank',
-    providerOrderId: init.providerOrderId,
-    providerPaymentId: paymentId,
-  });
-  step(`return confirm -> ${confirmed.state}`);
+  if (signed) {
+    // A tampered signature must be rejected and must not move the order.
+    const sig = rq.get('signature') ?? '';
+    const flipped = sig.slice(0, -1) + (sig.endsWith('0') ? '1' : '0');
+    const bad = await fetch(`${SHOP}/payments/${order.orderId}/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(verifyBody(redirect, flipped)),
+    });
+    const badBody = await bad.json().catch(() => null);
+    if (bad.status !== 400 || badBody?.code !== 'SIGNATURE_INVALID') {
+      fail(`tampered redirect: expected 400 SIGNATURE_INVALID, got ${bad.status} ${badBody?.code}`);
+    }
+    const untouched = await shop('GET', `/payments/${order.orderId}/status`);
+    if (untouched.attempts.length !== 0) fail('tampered redirect recorded an attempt');
+    step('tampered redirect rejected (SIGNATURE_INVALID), nothing recorded');
+  }
+
+  // What the storefront return page does: forward the redirect for verification.
+  const confirmed = await shop('POST', `/payments/${order.orderId}/verify`, verifyBody(redirect));
+  step(`return ${signed ? 'signature verified' : 'confirmed with the bank'} -> ${confirmed.state}`);
   if (!['PENDING', 'PAID'].includes(confirmed.state)) fail(`unexpected state ${confirmed.state}`);
 
   const captured = await until('payment.captured webhook', CAPTURE_TIMEOUT_MS, () =>

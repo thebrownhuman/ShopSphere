@@ -5,11 +5,14 @@ import type {
   CheckoutDescriptor,
   CreateGatewayOrderInput,
   GatewayOrder,
+  GatewayOrderState,
   GatewayPayment,
   GatewayPaymentStatus,
   GatewayRefund,
   NormalizedEvent,
   PaymentProvider,
+  ReturnCheck,
+  ReturnRedirect,
 } from './payment-provider';
 import { hmacSha256Hex, signaturesMatch } from './signature';
 
@@ -22,6 +25,8 @@ export interface RealBankConfig {
   keySecret: string;
   publishableKey: string;
   webhookSecret: string;
+  /** The key before the current one, kept so redirects of orders made with it still verify. */
+  previousKey?: { keyId: string; keySecret: string } | null;
   /** Webhooks whose timestamp is further than this from now are rejected (replay window). */
   webhookToleranceSec?: number;
   /** Clock in ms; injectable for tests. */
@@ -115,6 +120,57 @@ export function toGatewayPayment(p: BankWirePayment): GatewayPayment {
   };
 }
 
+/** Bank order states -> ours. Unpaid orders expire after 30 min (EXPIRED). */
+export function mapBankOrderStatus(status: string): GatewayOrderState {
+  switch (status) {
+    case 'PAID':
+      return 'paid';
+    case 'EXPIRED':
+      return 'expired';
+    case 'CANCELLED':
+      return 'cancelled';
+    default: // CREATED, ATTEMPTED: still payable
+      return 'open';
+  }
+}
+
+/**
+ * The message the bank signs for a return redirect (bank v1.1.1), or null for a status it never
+ * signs: `order|payment` (AUTHORIZED), `order|payment|FAILED`, `order||CANCELLED` (cancel link,
+ * no payment).
+ */
+export function returnSignatureMessage(
+  orderId: string,
+  paymentId: string | null,
+  status: string | null,
+): string | null {
+  switch (status) {
+    case 'AUTHORIZED':
+      return paymentId ? `${orderId}|${paymentId}` : null;
+    case 'FAILED':
+      return paymentId ? `${orderId}|${paymentId}|FAILED` : null;
+    case 'CANCELLED':
+      return `${orderId}||CANCELLED`;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Bank return-redirect signature: lowercase hex HMAC-SHA256(key secret, message), compared in
+ * constant time. `keySecret` is the full `sk_test_…`/`sk_live_…` of the key named by `key_id`.
+ */
+export function verifyReturnSignature(
+  keySecret: string,
+  orderId: string,
+  paymentId: string | null,
+  status: string | null,
+  signature: string,
+): boolean {
+  const message = returnSignatureMessage(orderId, paymentId, status);
+  return message !== null && signaturesMatch(hmacSha256Hex(keySecret, message), signature);
+}
+
 /**
  * Bank `Bank-Signature` header: one or more `v1=<hex>` values (two while the merchant rotates its
  * webhook secret), comma or space separated. Valid if any v1 value matches
@@ -140,8 +196,10 @@ export function verifyBankSignature(
  * ShopSphere Bank, the real one: the user's bank gateway (separate Java service), selected with
  * BANK_GATEWAY_MODE=real. Unlike apps/bank-sim it does not mirror Razorpay:
  * - money is `{paise, currency}`, orders carry `returnUrl` and capture mode up front;
- * - the return redirect is signed with a bank-internal key we cannot check, so the redirect is
- *   only a hint and is confirmed with an authenticated GET (see confirmRedirect);
+ * - the return redirect is signed with the API key the order was made with (`key_id` names it);
+ *   legacy redirects without `key_id` are confirmed with an authenticated GET (see checkReturn).
+ *   Either way the redirect is only a hint: an order is paid on payment.captured or a captured
+ *   payment read from the bank, never on the redirect;
  * - webhooks are signed over `timestamp.body` with a replay window (verifyWebhook);
  * - capture is AUTOMATIC: a bank job captures about a minute after authorisation.
  */
@@ -186,24 +244,52 @@ export class RealBankProvider implements PaymentProvider {
     return { kind: 'redirect', url: url.toString() };
   }
 
-  /** The bank signs redirects with a key it never shares: nothing we can verify. */
+  /** Unused: the service calls checkReturn() for this provider (redirects carry key_id/status). */
   verifySignature(): boolean {
     return false;
   }
 
   /**
-   * Server-side confirmation of a return redirect: fetches the payment with our API key and
-   * checks it belongs to the order the redirect claimed. Returns null if it does not.
+   * Return redirect `?order_id&payment_id&status&key_id&signature`. With `key_id`: verify the
+   * signature with that key's secret (current or previous key; an unknown key is rejected).
+   * Without `key_id` (legacy, bank-internal signature): read the order, and the claimed payment,
+   * with our API key instead.
    */
-  async confirmRedirect(input: {
-    providerOrderId: string;
-    providerPaymentId: string;
-  }): Promise<GatewayPayment | null> {
-    const p = await this.call<BankWirePayment>(
-      'GET',
-      `/payments/${encodeURIComponent(input.providerPaymentId)}`,
+  async checkReturn(input: ReturnRedirect): Promise<ReturnCheck> {
+    const { providerOrderId: orderId, providerPaymentId: paymentId, status } = input;
+    if (input.keyId) {
+      const secret = this.secretFor(input.keyId);
+      if (!secret) return { kind: 'rejected', reason: 'unknown key_id' };
+      if (status !== 'AUTHORIZED' && status !== 'FAILED' && status !== 'CANCELLED') {
+        return { kind: 'rejected', reason: 'unsigned status' };
+      }
+      return verifyReturnSignature(secret, orderId, paymentId, status, input.signature)
+        ? { kind: 'signed', status }
+        : { kind: 'rejected', reason: 'signature mismatch' };
+    }
+
+    const orderState = await this.fetchOrderState(orderId);
+    if (!paymentId) return { kind: 'confirmed', orderState, payment: null };
+    const payment = (await this.fetchStatus(orderId)).find(
+      (p) => p.providerPaymentId === paymentId,
     );
-    return p.orderId === input.providerOrderId ? toGatewayPayment(p) : null;
+    return payment
+      ? { kind: 'confirmed', orderState, payment }
+      : { kind: 'rejected', reason: 'payment does not belong to the order' };
+  }
+
+  async fetchOrderState(providerOrderId: string): Promise<GatewayOrderState> {
+    const order = await this.call<BankWireOrder>(
+      'GET',
+      `/orders/${encodeURIComponent(providerOrderId)}`,
+    );
+    return mapBankOrderStatus(order.status);
+  }
+
+  private secretFor(keyId: string): string | null {
+    if (keyId === this.cfg.keyId) return this.cfg.keySecret;
+    const prev = this.cfg.previousKey;
+    return prev && keyId === prev.keyId ? prev.keySecret : null;
   }
 
   verifyWebhook(rawBody: Buffer, headers: Headers): NormalizedEvent {
@@ -266,6 +352,11 @@ export class RealBankProvider implements PaymentProvider {
     return { eventId, type: 'other', rawType: type };
   }
 
+  /**
+   * Only for MANUAL-capture orders (ours are AUTOMATIC, so reconcile never calls it). The bank
+   * takes an optional partial amount; we always send the amount. There is no void endpoint: an
+   * uncaptured authorisation expires after 7 days.
+   */
   async capture(providerPaymentId: string, amountPaise: bigint, currency: string): Promise<void> {
     await this.call(
       'POST',
@@ -275,6 +366,10 @@ export class RealBankProvider implements PaymentProvider {
     );
   }
 
+  /**
+   * `POST /payments/{id}/refunds` answers 201 with the refund. The bank refunds in full when the
+   * amount is left out; we always send it, so a partial refund is never widened by mistake.
+   */
   async refund(
     providerPaymentId: string,
     amountPaise: bigint,
