@@ -18,6 +18,16 @@ export const paymentEnvSchema = z
     BANK_KEY_ID: z.string().min(1).default('ssb_test_key_id'),
     BANK_KEY_SECRET: z.string().min(1).default('ssb_test_key_secret'),
     BANK_WEBHOOK_SECRET: z.string().min(1).default('ssb_test_webhook_secret'),
+    /**
+     * Which "ShopSphere Bank" backs provider `bank`: `sim` = apps/bank-sim (CI, E2E, default),
+     * `real` = the separate bank gateway (BANK_API_BASE_URL etc.; BANK_KEY_ID, BANK_KEY_SECRET and
+     * BANK_WEBHOOK_SECRET then hold that gateway's TEST credentials).
+     */
+    BANK_GATEWAY_MODE: z.enum(['sim', 'real']).default('sim'),
+    BANK_API_BASE_URL: z.string().url().optional(),
+    BANK_CHECKOUT_BASE_URL: z.string().url().optional(),
+    BANK_PUBLISHABLE_KEY: z.string().startsWith('pk_').optional(),
+    BANK_MERCHANT_ID: z.string().uuid().optional(),
     /** Worker -> API internal calls (reconcile) and manual refunds until admin RBAC lands. */
     PAYMENT_INTERNAL_TOKEN: z.string().min(16).default('dev-internal-token-change-me'),
     PAYMENT_DEV_ROUTES: bool.optional(),
@@ -36,6 +46,18 @@ export const paymentEnvSchema = z
             webhookSecret: env.RAZORPAY_WEBHOOK_SECRET,
           }
         : null,
+    realBank:
+      env.BANK_GATEWAY_MODE === 'real'
+        ? {
+            apiBaseUrl: env.BANK_API_BASE_URL ?? '',
+            checkoutBaseUrl: env.BANK_CHECKOUT_BASE_URL ?? '',
+            publishableKey: env.BANK_PUBLISHABLE_KEY ?? '',
+            merchantId: env.BANK_MERCHANT_ID ?? null,
+            keyId: env.BANK_KEY_ID,
+            keySecret: env.BANK_KEY_SECRET,
+            webhookSecret: env.BANK_WEBHOOK_SECRET,
+          }
+        : null,
   }));
 
 export type PaymentConfig = z.infer<typeof paymentEnvSchema>;
@@ -46,6 +68,23 @@ export function loadPaymentConfig(raw: Record<string, string | undefined>): Paym
   if (!result.success) {
     const issues = result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
     throw new Error(`Invalid payment environment: ${issues}`);
+  }
+  if (result.data.BANK_GATEWAY_MODE === 'real') {
+    // Real mode must never fall back to the simulator's well-known keys.
+    const required = [
+      'BANK_API_BASE_URL',
+      'BANK_CHECKOUT_BASE_URL',
+      'BANK_PUBLISHABLE_KEY',
+      'BANK_KEY_ID',
+      'BANK_KEY_SECRET',
+      'BANK_WEBHOOK_SECRET',
+    ];
+    const missing = required.filter((k) => !raw[k]);
+    if (missing.length) {
+      throw new Error(
+        `Invalid payment environment: BANK_GATEWAY_MODE=real needs ${missing.join(', ')}`,
+      );
+    }
   }
   if (result.data.NODE_ENV === 'production' && raw.PAYMENT_INTERNAL_TOKEN === undefined) {
     throw new Error(

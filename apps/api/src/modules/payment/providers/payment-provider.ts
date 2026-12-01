@@ -6,6 +6,8 @@ export interface CreateGatewayOrderInput {
   /** Our order id, echoed back by the gateway. */
   receipt: string;
   idempotencyKey: string;
+  /** Where the gateway sends the shopper back; gateways that fix it per order need it here. */
+  returnUrl?: string;
 }
 
 export interface GatewayOrder {
@@ -57,6 +59,8 @@ export type CheckoutDescriptor =
 
 export interface PaymentProvider {
   readonly name: ProviderName;
+  /** The gateway captures authorised payments itself; reconciliation must not call capture(). */
+  readonly autoCapture?: boolean;
   createOrder(input: CreateGatewayOrderInput): Promise<GatewayOrder>;
   checkout(order: GatewayOrder, callbackUrl: string): CheckoutDescriptor;
   /** Verifies the signed browser redirect (order id | payment id). */
@@ -65,6 +69,15 @@ export interface PaymentProvider {
     providerPaymentId: string;
     signature: string;
   }): boolean;
+  /**
+   * For gateways whose redirect signature we cannot verify: confirms the redirect with an
+   * authenticated server call instead. Null when the payment does not belong to that order.
+   * When present, the service uses it instead of verifySignature().
+   */
+  confirmRedirect?(input: {
+    providerOrderId: string;
+    providerPaymentId: string;
+  }): Promise<GatewayPayment | null>;
   /** Verifies and normalises a webhook; throws AppError WEBHOOK_SIGNATURE_INVALID on tamper. */
   verifyWebhook(
     rawBody: Buffer,

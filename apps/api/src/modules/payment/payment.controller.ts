@@ -41,7 +41,8 @@ const verifySchema = z.object({
   provider: z.enum(PROVIDERS),
   providerOrderId: z.string().min(1).max(64),
   providerPaymentId: z.string().min(1).max(64),
-  signature: z.string().min(1).max(256),
+  /** HMAC from the redirect; empty for gateways confirmed server-side (real ShopSphere Bank). */
+  signature: z.string().max(256).default(''),
 });
 
 const devOrderSchema = z.object({
@@ -57,7 +58,7 @@ const refundSchema = z.object({
   amountPaise: z.number().int().positive(),
 });
 
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+function parse<S extends z.ZodTypeAny>(schema: S, value: unknown): z.output<S> {
   const result = schema.safeParse(value);
   if (!result.success) {
     throw new AppError(

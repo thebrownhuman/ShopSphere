@@ -145,14 +145,16 @@ export function OrderResult() {
     const paymentId = q.get('payment_id');
     const signature = q.get('signature');
     const providerOrderId = q.get('order_id');
+    // The real ShopSphere Bank signs its redirect with a key we cannot check: the server then
+    // confirms the payment with the bank itself, so a missing/opaque signature is still sent on.
     const verify =
-      paymentId && signature && providerOrderId
+      paymentId && providerOrderId
         ? api
             .verifyRedirect(orderId, {
               provider: (q.get('provider') ?? 'bank') as GatewayProvider,
               providerOrderId,
               providerPaymentId: paymentId,
-              signature,
+              signature: signature ?? '',
             })
             .catch(() => undefined)
         : Promise.resolve();

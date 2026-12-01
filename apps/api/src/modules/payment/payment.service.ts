@@ -13,7 +13,11 @@ import {
   RETRY_WINDOW_MS,
 } from './domain/payment.types';
 import { PAYABLE_ORDER_SOURCE, PayableOrderSource } from './orders/payable-order-source';
-import type { GatewayPayment, NormalizedEvent } from './providers/payment-provider';
+import type {
+  GatewayPayment,
+  NormalizedEvent,
+  PaymentProvider,
+} from './providers/payment-provider';
 import { ProviderRegistry } from './providers/provider.registry';
 import {
   AttemptRecord,
@@ -106,6 +110,7 @@ export class PaymentService {
         currency: order.currency,
         receipt: orderId,
         idempotencyKey: `${orderId}:${provider.name}:${idempotencyKey}`,
+        returnUrl: callbackUrl,
       });
       if (gatewayOrder.amountPaise !== order.amountPaise) {
         throw new AppError(
@@ -143,7 +148,9 @@ export class PaymentService {
 
   /**
    * Browser return (`/checkout/result`): verifies the redirect HMAC and marks the payment PENDING.
-   * Does not mark the order paid; that waits for the webhook.
+   * Does not mark the order paid; that waits for the webhook. Gateways whose redirect we cannot
+   * verify (real ShopSphere Bank) are confirmed with an authenticated status fetch instead, which
+   * is applied like a reconciliation result (so an already-captured payment marks the order paid).
    */
   async verifyReturn(
     orderId: string,
@@ -155,6 +162,7 @@ export class PaymentService {
     },
   ) {
     const provider = this.providers.get(input.provider);
+    if (provider.confirmRedirect) return this.confirmReturn(orderId, provider, input);
     if (!provider.verifySignature(input)) {
       throw new AppError('SIGNATURE_INVALID', 'Payment signature verification failed');
     }
@@ -194,6 +202,33 @@ export class PaymentService {
     return this.status(orderId);
   }
 
+  private async confirmReturn(
+    orderId: string,
+    provider: PaymentProvider,
+    input: { providerOrderId: string; providerPaymentId: string },
+  ) {
+    const payment = (await this.repo.listPaymentsByOrder(orderId)).find(
+      (p) => p.provider === provider.name && p.providerOrderId === input.providerOrderId,
+    );
+    if (!payment) {
+      throw new AppError(
+        'PAYMENT_NOT_FOUND',
+        'No such payment for this order',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    const gp = await provider.confirmRedirect!(input);
+    if (!gp) throw new AppError('SIGNATURE_INVALID', 'Payment does not belong to this order');
+    const event = paymentEventFor(gp, 'confirm');
+    if (event) {
+      await this.applyEvent(provider.name, event, {
+        source: 'return-confirm',
+        payment: jsonSafe(gp),
+      });
+    }
+    return this.status(orderId);
+  }
+
   async status(orderId: string) {
     const [payments, attempts, winner, refunds] = await Promise.all([
       this.repo.listPaymentsByOrder(orderId),
@@ -225,8 +260,17 @@ export class PaymentService {
     const payload = JSON.parse(rawBody.toString('utf8')) as unknown;
     const { outcome } = await this.applyEvent(provider.name, event, payload);
     this.metrics?.paymentOutcomes.inc({ provider: provider.name, type: event.type, outcome });
-    const createdAt = (payload as { created_at?: unknown }).created_at;
-    if (typeof createdAt === 'number' && outcome !== 'DUPLICATE_EVENT') {
+    const { created_at: createdAtSec, createdAt: createdAtIso } = payload as {
+      created_at?: unknown;
+      createdAt?: unknown;
+    };
+    const createdAt =
+      typeof createdAtSec === 'number'
+        ? createdAtSec
+        : typeof createdAtIso === 'string'
+          ? Date.parse(createdAtIso) / 1000
+          : NaN;
+    if (Number.isFinite(createdAt) && outcome !== 'DUPLICATE_EVENT') {
       this.metrics?.webhookLag.observe(
         { provider: provider.name },
         Math.max(0, Date.now() / 1000 - createdAt),
@@ -316,26 +360,15 @@ export class PaymentService {
       try {
         const provider = this.providers.get(payment.provider);
         for (const gp of await provider.fetchStatus(payment.providerOrderId)) {
-          const type =
-            gp.status === 'captured'
-              ? 'payment.captured'
-              : gp.status === 'failed'
-                ? 'payment.failed'
-                : gp.status === 'authorized'
-                  ? 'payment.authorized'
-                  : null;
-          if (!type) continue;
-          const event: PaymentEvent = {
-            eventId: `recon:${gp.providerPaymentId}:${gp.status}`,
-            type,
-            payment: gp,
-          };
+          const event = paymentEventFor(gp, 'recon');
+          if (!event) continue;
           const { outcome } = await this.applyEvent(payment.provider, event, {
             source: 'reconciliation',
             payment: jsonSafe(gp),
           });
           if (outcome !== 'DUPLICATE_EVENT') summary.applied += 1;
           if (
+            !provider.autoCapture &&
             gp.status === 'authorized' &&
             gp.amountPaise === payment.amount &&
             !(await this.repo.getOrderCapture(payment.orderId))
@@ -594,6 +627,21 @@ export class PaymentService {
       return fn();
     }
   }
+}
+
+/** A gateway status read (reconciliation, return confirmation) as an event; null = nothing to apply. */
+function paymentEventFor(gp: GatewayPayment, source: 'recon' | 'confirm'): PaymentEvent | null {
+  const type =
+    gp.status === 'captured'
+      ? 'payment.captured'
+      : gp.status === 'failed'
+        ? 'payment.failed'
+        : gp.status === 'authorized'
+          ? 'payment.authorized'
+          : null;
+  return type
+    ? { eventId: `${source}:${gp.providerPaymentId}:${gp.status}`, type, payment: gp }
+    : null;
 }
 
 function viewPayment(p: PaymentRecord) {

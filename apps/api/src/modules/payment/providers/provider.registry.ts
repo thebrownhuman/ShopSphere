@@ -5,6 +5,7 @@ import { PAYMENT_CONFIG, PaymentConfig } from '../payment.config';
 import { BankProvider } from './bank.provider';
 import type { PaymentProvider } from './payment-provider';
 import { RazorpayProvider } from './razorpay.provider';
+import { RealBankProvider } from './real-bank.provider';
 
 @Injectable()
 export class ProviderRegistry {
@@ -13,17 +14,19 @@ export class ProviderRegistry {
   constructor(@Inject(PAYMENT_CONFIG) cfg: PaymentConfig) {
     this.providers.set(
       'bank',
-      new BankProvider(
-        {
-          apiBaseUrl: cfg.BANK_API_URL,
-          keyId: cfg.BANK_KEY_ID,
-          keySecret: cfg.BANK_KEY_SECRET,
-          webhookSecret: cfg.BANK_WEBHOOK_SECRET,
-          signatureHeader: 'x-bank-signature',
-          eventIdHeader: 'x-bank-event-id',
-        },
-        cfg.BANK_CHECKOUT_URL,
-      ),
+      cfg.realBank
+        ? new RealBankProvider(cfg.realBank)
+        : new BankProvider(
+            {
+              apiBaseUrl: cfg.BANK_API_URL,
+              keyId: cfg.BANK_KEY_ID,
+              keySecret: cfg.BANK_KEY_SECRET,
+              webhookSecret: cfg.BANK_WEBHOOK_SECRET,
+              signatureHeader: 'x-bank-signature',
+              eventIdHeader: 'x-bank-event-id',
+            },
+            cfg.BANK_CHECKOUT_URL,
+          ),
     );
     if (cfg.razorpay) {
       this.providers.set(

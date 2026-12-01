@@ -32,6 +32,11 @@ export class BankPayoutClient {
     idempotencyKey: string;
     fundAccount: FundAccount;
   }): Promise<PayoutResult> {
+    // The real bank gateway has no payout API, and BANK_KEY_ID/SECRET then hold the real
+    // gateway key: never send it to the simulator URL. Payouts stay PROCESSING and retry.
+    if (this.cfg.realBank) {
+      throw new PayoutUnavailableError('payouts are not available with BANK_GATEWAY_MODE=real');
+    }
     const auth = Buffer.from(`${this.cfg.BANK_KEY_ID}:${this.cfg.BANK_KEY_SECRET}`).toString(
       'base64',
     );
